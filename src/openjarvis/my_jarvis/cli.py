@@ -23,11 +23,16 @@ def main() -> None:
 
 
 @main.command()
-@click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
+@click.option(
+    "--host",
+    default=lambda: __import__("os").environ.get("MY_JARVIS_HOST", "127.0.0.1"),
+    show_default="127.0.0.1 (or MY_JARVIS_HOST)",
+    help="Bind host.",
+)
 @click.option(
     "--port",
-    default=8765,
-    show_default=True,
+    default=lambda: int(__import__("os").environ.get("PORT", "8765")),
+    show_default="8765 (or $PORT)",
     type=int,
     help="Port to serve HUD + OpenJarvis API.",
 )

@@ -420,3 +420,137 @@ def test_briefing_and_channel_webhook_end_to_end(tmp_path: Path) -> None:
     )
     assert wh_res["ok"] is True
     assert rt.router.active_brain.id == "venice-deepseek"
+
+
+def test_cloudflare_workers_ai_engine_registration_and_generate() -> None:
+    from openjarvis.my_jarvis.cloudflare_engine import CloudflareWorkersAIEngine
+
+    register_my_jarvis_primitives()
+    assert EngineRegistry.contains("cloudflare_ai")
+
+    captured: Dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Edge GPU ready."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    eng = CloudflareWorkersAIEngine(
+        account_id="cf-acct-123",
+        api_key="cf-token-xyz",
+    )
+    eng._client = httpx.Client(
+        base_url=eng._host,
+        headers=eng._headers,
+        transport=httpx.MockTransport(_handler),
+    )
+    res = eng.generate(
+        [Message(role=Role.USER, content="Status?")],
+        model="@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    )
+    assert res["content"] == "Edge GPU ready."
+    assert (
+        captured["url"]
+        == "https://api.cloudflare.com/client/v4/accounts/cf-acct-123/ai/v1/chat/completions"
+    )
+    assert captured["auth"] == "Bearer cf-token-xyz"
+
+
+def test_cloud_access_gate_security_headers_and_cloud_mode(tmp_path: Path) -> None:
+    rt = MyJarvisRuntime(
+        router=BrainRouter(state_path=tmp_path / "brains.json"),
+        fact_store=LocalFactStore(path=tmp_path / "facts.jsonl"),
+        session_path=tmp_path / "history.json",
+        briefing_config_path=tmp_path / "briefing.json",
+        mcp_config_path=tmp_path / "mcp.json",
+    )
+    app = create_my_jarvis_app(
+        rt,
+        access_token="super-secret-jarvis-passphrase",
+        cloud_mode=True,
+    )
+    client = TestClient(app)
+
+    # Health & auth status are public and carry A+ security headers
+    hz = client.get("/healthz")
+    assert hz.status_code == 200
+    assert hz.json()["cloud_mode"] is True
+    assert hz.json()["auth_enabled"] is True
+    for h in (
+        "strict-transport-security",
+        "content-security-policy",
+        "x-content-type-options",
+        "x-frame-options",
+        "referrer-policy",
+        "permissions-policy",
+        "cross-origin-opener-policy",
+    ):
+        assert h in hz.headers, f"Missing security header: {h}"
+
+    # Unauthenticated API requests are blocked with 401
+    assert client.get("/api/jarvis/status").status_code == 401
+    assert client.get("/v1/models").status_code == 401
+
+    # Bearer token authenticates cleanly
+    ok_bearer = client.get(
+        "/api/jarvis/status",
+        headers={"Authorization": "Bearer super-secret-jarvis-passphrase"},
+    )
+    assert ok_bearer.status_code == 200
+    assert ok_bearer.json()["cloud_mode"] is True
+
+    # Wrong login token fails
+    assert (
+        client.post("/api/jarvis/auth/login", json={"token": "wrong"}).status_code
+        == 401
+    )
+
+    # Valid login sets HttpOnly cookie and unlocks session
+    login = client.post(
+        "/api/jarvis/auth/login",
+        json={"token": "super-secret-jarvis-passphrase"},
+    )
+    assert login.status_code == 200
+    assert client.get("/api/jarvis/status").status_code == 200
+
+    # Cloud mode blocks arbitrary local filesystem scanning & stdio MCP subprocesses
+    assert client.post("/api/jarvis/audit/repo", json={"path": "."}).status_code == 403
+    stdio_resp = client.post(
+        "/api/jarvis/mcp/servers",
+        json={
+            "server_id": "local-shell",
+            "name": "Local",
+            "transport": "stdio",
+            "command": "echo",
+        },
+    )
+    assert stdio_resp.status_code == 403
+
+    # Streamable HTTP MCP remains enabled in cloud mode
+    http_mcp = client.post(
+        "/api/jarvis/mcp/servers",
+        json={
+            "server_id": "remote-mcp",
+            "name": "Remote HTTP MCP",
+            "transport": "http",
+            "url": "https://api.githubcopilot.com/mcp/",
+        },
+    )
+    assert http_mcp.status_code == 200
+
+    # Logout re-locks the session
+    assert client.post("/api/jarvis/auth/logout").status_code == 200
+    assert client.get("/api/jarvis/status").status_code == 401

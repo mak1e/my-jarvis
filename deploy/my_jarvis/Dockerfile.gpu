@@ -1,0 +1,39 @@
+# Optional NVIDIA L4 GPU container for Google Cloud Run GPU (runs local Ollama + My-JARVIS together).
+# Deploy with: ./deploy/gcp/deploy_cloud_run.sh --project <PROJECT_ID> --gpu
+
+FROM mirror.gcr.io/library/python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080 \
+    MY_JARVIS_HOST=0.0.0.0 \
+    MY_JARVIS_CLOUD_MODE=true \
+    OPENJARVIS_HOME=/data \
+    OLLAMA_HOST=http://127.0.0.1:11434 \
+    OLLAMA_MODELS=/data/ollama \
+    MY_JARVIS_OLLAMA_MODEL=qwen3:8b
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl zstd && \
+    curl -fsSL https://ollama.com/install.sh | sh && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+RUN pip install --no-cache-dir uv && \
+    uv export --frozen --no-dev --extra server --extra inference-cloud --no-emit-project > requirements.txt && \
+    uv pip install --system --no-deps -r requirements.txt
+
+COPY src/ src/
+COPY scripts/install scripts/install
+COPY deploy/windows deploy/windows
+COPY configs/openjarvis/examples configs/openjarvis/examples
+
+ENV SETUPTOOLS_SCM_PRETEND_VERSION=1.0.5
+RUN uv pip install --system --no-deps . && mkdir -p /data/ollama
+
+COPY deploy/my_jarvis/entrypoint_gpu.sh /usr/local/bin/entrypoint_gpu.sh
+RUN chmod +x /usr/local/bin/entrypoint_gpu.sh
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/entrypoint_gpu.sh"]

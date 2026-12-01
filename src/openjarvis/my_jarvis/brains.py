@@ -273,6 +273,42 @@ DEFAULT_BRAINS: List[BrainProfile] = [
         cost_per_1m_out=1.50,
     ),
     BrainProfile(
+        id="cf-llama-70b",
+        name="Cloudflare Llama 3.3 70B",
+        provider="cloudflare_ai",
+        model="@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        description="Serverless GPU Llama 3.3 70B running on Cloudflare Workers AI credits.",
+        tier="frontier",
+        aliases=["cloudflare", "cf", "cf llama", "workers ai", "llama 70b"],
+        env_var="CLOUDFLARE_API_TOKEN",
+        cost_per_1m_in=0.29,
+        cost_per_1m_out=2.25,
+    ),
+    BrainProfile(
+        id="cf-deepseek-r1",
+        name="Cloudflare DeepSeek-R1 (32B)",
+        provider="cloudflare_ai",
+        model="@cf/deepseek-ai/deepseek-r1-distill-qwen-32b",
+        description="DeepSeek-R1 32B reasoning on Cloudflare Workers AI serverless GPUs.",
+        tier="frontier",
+        aliases=["cf deepseek", "cloudflare deepseek", "cf r1"],
+        env_var="CLOUDFLARE_API_TOKEN",
+        cost_per_1m_in=0.50,
+        cost_per_1m_out=2.00,
+    ),
+    BrainProfile(
+        id="cf-qwen-coder",
+        name="Cloudflare Qwen 2.5 Coder (32B)",
+        provider="cloudflare_ai",
+        model="@cf/qwen/qwen2.5-coder-32b-instruct",
+        description="High-speed 32B coding specialist on Cloudflare Workers AI.",
+        tier="frontier",
+        aliases=["cf qwen", "cloudflare qwen", "cf coder"],
+        env_var="CLOUDFLARE_API_TOKEN",
+        cost_per_1m_in=0.66,
+        cost_per_1m_out=1.00,
+    ),
+    BrainProfile(
         id="builtin-offline",
         name="JARVIS Core (Offline Tools)",
         provider="jarvis_offline",
@@ -288,6 +324,7 @@ DEFAULT_BRAINS: List[BrainProfile] = [
 
 PROVIDER_ENV_KEYS: Dict[str, str] = {
     "venice": "VENICE_API_KEY",
+    "cloudflare": "CLOUDFLARE_API_TOKEN",
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
     "gemini": "GEMINI_API_KEY",
@@ -360,6 +397,7 @@ def load_saved_keys() -> Dict[str, str]:
     for env_name in list(PROVIDER_ENV_KEYS.values()) + [
         "GOOGLE_API_KEY",
         "OLLAMA_HOST",
+        "CLOUDFLARE_ACCOUNT_ID",
     ]:
         val = os.environ.get(env_name, "").strip()
         if val:
@@ -501,6 +539,7 @@ class BrainRouter:
             return
         for candidate in (
             "venice-deepseek",
+            "cf-llama-70b",
             "claude-sonnet",
             "deepseek-cloud",
             "gpt-5",
@@ -545,6 +584,11 @@ class BrainRouter:
         if brain.provider == "ollama":
             live, _ = self._probe_ollama_live()
             return live
+        if brain.provider == "cloudflare_ai":
+            keys = load_saved_keys()
+            return bool(
+                keys.get("CLOUDFLARE_API_TOKEN") and keys.get("CLOUDFLARE_ACCOUNT_ID")
+            )
         if brain.env_var:
             keys = load_saved_keys()
             if brain.env_var == "GEMINI_API_KEY" and keys.get("GOOGLE_API_KEY"):
@@ -580,6 +624,14 @@ class BrainRouter:
                     )
                 else:
                     status_note = f"Ollama not running at {self._ollama_host}"
+            elif brain.provider == "cloudflare_ai":
+                has_tok = bool(keys.get("CLOUDFLARE_API_TOKEN"))
+                has_acc = bool(keys.get("CLOUDFLARE_ACCOUNT_ID"))
+                ready = has_tok and has_acc
+                if ready:
+                    status_note = f"Cloudflare AI ready ({mask_secret(keys['CLOUDFLARE_API_TOKEN'])})"
+                else:
+                    status_note = "Set CLOUDFLARE_API_TOKEN + Account ID in Brains tab"
             else:
                 has_key = bool(keys.get(brain.env_var)) or (
                     brain.env_var == "GEMINI_API_KEY"
@@ -680,7 +732,14 @@ class BrainRouter:
         if not clean_id:
             raise ValueError("brain_id must contain alphanumeric characters.")
         provider_clean = provider.strip().lower()
-        if provider_clean not in ("ollama", "venice", "cloud", "llamacpp", "lmstudio"):
+        if provider_clean not in (
+            "ollama",
+            "venice",
+            "cloudflare_ai",
+            "cloud",
+            "llamacpp",
+            "lmstudio",
+        ):
             raise ValueError(f"Unsupported provider: {provider!r}")
         tier = (
             "local"
@@ -689,6 +748,8 @@ class BrainRouter:
         )
         if not env_var and provider_clean == "venice":
             env_var = "VENICE_API_KEY"
+        elif not env_var and provider_clean == "cloudflare_ai":
+            env_var = "CLOUDFLARE_API_TOKEN"
         bp = BrainProfile(
             id=clean_id,
             name=name.strip() or model,
@@ -729,6 +790,24 @@ class BrainRouter:
                 "live": live,
                 "models": models,
             }
+        if prov == "cloudflare":
+            if api_key.strip():
+                save_provider_secret("CLOUDFLARE_API_TOKEN", api_key)
+            if host.strip():
+                save_provider_secret("CLOUDFLARE_ACCOUNT_ID", host.strip())
+            self._engine_cache.clear()
+            keys = load_saved_keys()
+            ready = bool(
+                keys.get("CLOUDFLARE_API_TOKEN") and keys.get("CLOUDFLARE_ACCOUNT_ID")
+            )
+            return {
+                "ok": True,
+                "provider": "cloudflare",
+                "env_var": "CLOUDFLARE_API_TOKEN",
+                "configured": ready,
+                "masked": mask_secret(keys.get("CLOUDFLARE_API_TOKEN", "")),
+                "account_id": keys.get("CLOUDFLARE_ACCOUNT_ID", ""),
+            }
         env_var = PROVIDER_ENV_KEYS.get(prov)
         if not env_var:
             raise ValueError(f"Unknown provider: {provider!r}")
@@ -762,6 +841,7 @@ class BrainRouter:
         ]
         meta = {
             "venice": ("Venice AI (Uncensored / Private)", "uncensored"),
+            "cloudflare": ("Cloudflare Workers AI (Serverless GPUs)", "frontier"),
             "anthropic": ("Anthropic Claude", "frontier"),
             "deepseek": ("DeepSeek Direct API", "frontier"),
             "openai": ("OpenAI GPT", "frontier"),
@@ -773,15 +853,28 @@ class BrainRouter:
             if prov == "gemini" and not val:
                 val = keys.get("GOOGLE_API_KEY", "")
             label, kind = meta[prov]
+            if prov == "cloudflare":
+                acc = keys.get("CLOUDFLARE_ACCOUNT_ID", "")
+                configured = bool(val and acc)
+                status = (
+                    "Workers AI Ready"
+                    if configured
+                    else ("Set Account ID" if val else "Not Set")
+                )
+            else:
+                acc = ""
+                configured = bool(val)
+                status = "Key Configured" if val else "Not Set"
             out.append(
                 {
                     "provider": prov,
                     "label": label,
                     "type": kind,
                     "env_var": env_var,
-                    "configured": bool(val),
+                    "host": acc,
+                    "configured": configured,
                     "masked": mask_secret(val),
-                    "status": "Key Configured" if val else "Not Set",
+                    "status": status,
                 }
             )
         return out
@@ -800,6 +893,10 @@ class BrainRouter:
             eng: InferenceEngine = BuiltinOfflineEngine()
         elif target.provider == "venice":
             eng = VeniceEngine(host=target.host or None)
+        elif target.provider == "cloudflare_ai":
+            from openjarvis.my_jarvis.cloudflare_engine import CloudflareWorkersAIEngine
+
+            eng = CloudflareWorkersAIEngine(host=target.host or None)
         elif target.provider == "ollama":
             from openjarvis.engine.ollama import OllamaEngine
 
