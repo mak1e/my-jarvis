@@ -1,0 +1,76 @@
+name: Deploy My-JARVIS to Google Cloud Run
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "GCP Cloud Run region"
+        required: false
+        default: "us-central1"
+      service_name:
+        description: "Cloud Run service name"
+        required: false
+        default: "my-jarvis"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push image via Cloud Build
+        env:
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REGION: ${{ inputs.region || 'us-central1' }}
+          SERVICE: ${{ inputs.service_name || 'my-jarvis' }}
+        run: |
+          gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com --project "$PROJECT_ID"
+          gcloud artifacts repositories describe my-jarvis --location="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1 || \
+            gcloud artifacts repositories create my-jarvis --repository-format=docker --location="$REGION" --project="$PROJECT_ID"
+          IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/my-jarvis/${SERVICE}:${GITHUB_SHA}"
+          cat > /tmp/cloudbuild.yaml <<EOF
+          steps:
+            - name: 'gcr.io/cloud-builders/docker'
+              args: ['build', '-f', 'deploy/my_jarvis/Dockerfile', '-t', '${IMAGE}', '.']
+          images:
+            - '${IMAGE}'
+          EOF
+          gcloud builds submit --config /tmp/cloudbuild.yaml --project "$PROJECT_ID" .
+          echo "IMAGE_URI=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Deploy to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ inputs.service_name || 'my-jarvis' }}
+          region: ${{ inputs.region || 'us-central1' }}
+          image: ${{ env.IMAGE_URI }}
+          flags: >-
+            --allow-unauthenticated
+            --port=8080
+            --cpu=1
+            --memory=1Gi
+            --min-instances=0
+            --max-instances=3
+          env_vars: |
+            MY_JARVIS_CLOUD_MODE=true
+            OPENJARVIS_HOME=/data
+            MY_JARVIS_ACCESS_TOKEN=${{ secrets.MY_JARVIS_ACCESS_TOKEN }}
+            VENICE_API_KEY=${{ secrets.VENICE_API_KEY }}
+            ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}
+            OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+            GEMINI_API_KEY=${{ secrets.GEMINI_API_KEY }}
+            CLOUDFLARE_API_TOKEN=${{ secrets.CLOUDFLARE_API_TOKEN }}
+            CLOUDFLARE_ACCOUNT_ID=${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

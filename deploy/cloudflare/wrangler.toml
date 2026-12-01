@@ -1,0 +1,14 @@
+name = "my-jarvis-edge"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# Optional: Uncomment to enable Cloudflare Workers AI directly at the edge
+# [ai]
+# binding = "AI"
+
+[vars]
+# Set ORIGIN_URL to your GCP Cloud Run service URL (or Cloudflare Tunnel URL)
+# Example: ORIGIN_URL = "https://my-jarvis-xxxx-uc.a.run.app"
+ORIGIN_URL = ""
+EDGE_ENVIRONMENT = "production"

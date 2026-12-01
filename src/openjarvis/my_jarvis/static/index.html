@@ -94,6 +94,7 @@
             <span>Tools</span>
           </label>
           <button class="btn-ghost" id="btn-clear-chat" title="Clear chat history">Clear Thread</button>
+          <button class="btn-ghost hidden" id="btn-lock-jarvis" title="Lock cloud session">Lock</button>
         </div>
       </header>
 
@@ -244,6 +245,7 @@
               <select id="cb-provider">
                 <option value="ollama">Ollama (Local)</option>
                 <option value="venice">Venice AI (Uncensored API)</option>
+                <option value="cloudflare_ai">Cloudflare Workers AI</option>
                 <option value="cloud">OpenJarvis Cloud (Claude/OpenAI/Gemini/DeepSeek/OpenRouter)</option>
                 <option value="llamacpp">llama.cpp Server</option>
                 <option value="lmstudio">LM Studio</option>
@@ -472,6 +474,19 @@ export ANTHROPIC_API_KEY="your-claude-key"
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Cloud Access Lock Screen (shown only when MY_JARVIS_ACCESS_TOKEN is configured) -->
+  <div class="auth-overlay hidden" id="auth-overlay" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <h2 id="auth-title">J.A.R.V.I.S. Access Gate</h2>
+      <p>This cloud deployment is protected by an access token. Enter your passphrase to unlock an HttpOnly session.</p>
+      <form id="auth-form" style="display:flex;flex-direction:column;gap:10px;">
+        <input type="password" id="auth-token-input" placeholder="Enter MY_JARVIS_ACCESS_TOKEN" autocomplete="current-password" required />
+        <div class="auth-error" id="auth-error"></div>
+        <button type="submit" class="btn-primary full-width">Unlock Command Center</button>
+      </form>
+    </div>
   </div>
 
   <div class="toast-container" id="toast-container" aria-live="polite"></div>

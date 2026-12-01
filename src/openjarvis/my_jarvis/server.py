@@ -6,18 +6,41 @@ available alongside ``/api/jarvis/*`` routes for multi-brain hot-swapping,
 morning briefings, messaging channels (Telegram/Discord/Slack/Webhook), neural
 speech (Kokoro/OpenAI/ElevenLabs/Whisper), MCP servers, memory, hardware, and
 defensive self-auditing.
+
+Cloud production hardening:
+- Set ``MY_JARVIS_ACCESS_TOKEN`` to require Bearer token or HMAC-signed HttpOnly
+  session cookie authentication on all API routes (HUD unlocks cleanly via lock screen).
+- Set ``MY_JARVIS_CLOUD_MODE=true`` (default in Docker/Cloud Run) to disable local
+  filesystem repo scanning and stdio subprocess MCPs while keeping Streamable HTTP
+  MCPs and passive website audits enabled.
+- Emits A+ HTTP security headers (HSTS, CSP, nosniff, X-Frame-Options, COOP, etc.)
+  and unauthenticated ``/healthz`` / ``/api/jarvis/health`` probes for Cloud Run
+  and Cloudflare edge checks.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import os
 import pathlib
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, FastAPI, File, HTTPException, Query, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from openjarvis.my_jarvis.audit import audit_local_repo, audit_website_posture
 from openjarvis.my_jarvis.hardware import (
@@ -31,11 +54,117 @@ from openjarvis.server.app import create_app
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).parent / "static"
+_SESSION_COOKIE_NAME = "jarvis_session"
+
+
+def _is_truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _session_signature(access_token: str) -> str:
+    return hmac.new(
+        access_token.encode("utf-8"),
+        b"my-jarvis-session-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _request_is_authenticated(request: Request, access_token: str) -> bool:
+    if not access_token:
+        return True
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        candidate = auth_header[7:].strip()
+        if hmac.compare_digest(candidate, access_token):
+            return True
+    token_header = request.headers.get("x-jarvis-token", "").strip()
+    if token_header and hmac.compare_digest(token_header, access_token):
+        return True
+    cookie_val = request.cookies.get(_SESSION_COOKIE_NAME, "").strip()
+    expected_sig = _session_signature(access_token)
+    if cookie_val and hmac.compare_digest(cookie_val, expected_sig):
+        return True
+    return False
+
+
+class _JarvisSecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Apply A+ HTTP security response headers for cloud deployments."""
+
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains; preload",
+        )
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "img-src 'self' data: blob:; "
+            "media-src 'self' blob:; "
+            "connect-src 'self'; "
+            "object-src 'none'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'self'"
+        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Referrer-Policy", "strict-origin-when-cross-origin"
+        )
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), geolocation=(), microphone=(self)",
+        )
+        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        return response
+
+
+class _JarvisAccessGateMiddleware(BaseHTTPMiddleware):
+    """Enforce Bearer/Cookie authentication on API routes when MY_JARVIS_ACCESS_TOKEN is set."""
+
+    _PUBLIC_EXACT = frozenset(
+        {
+            "/",
+            "/health",
+            "/healthz",
+            "/api/jarvis/health",
+            "/api/jarvis/auth/status",
+            "/api/jarvis/auth/login",
+            "/api/jarvis/auth/logout",
+            "/api/jarvis/channels/webhook/inbound",
+        }
+    )
+
+    def __init__(self, app: Any, *, access_token: str) -> None:
+        super().__init__(app)
+        self._access_token = access_token
+
+    async def dispatch(self, request: Request, call_next: Any) -> Response:
+        if not self._access_token or request.method == "OPTIONS":
+            return await call_next(request)
+        path = request.url.path
+        if path in self._PUBLIC_EXACT or path.startswith("/jarvis-static/"):
+            return await call_next(request)
+        if _request_is_authenticated(request, self._access_token):
+            return await call_next(request)
+        return JSONResponse(
+            status_code=401,
+            content={
+                "detail": "Authentication required. Unlock J.A.R.V.I.S. or supply Authorization: Bearer <token>.",
+                "auth_required": True,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
 # Request schemas
 # ---------------------------------------------------------------------------
+
+
+class AuthLoginRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=512)
 
 
 class ChatRequest(BaseModel):
@@ -143,20 +272,50 @@ def create_my_jarvis_app(
     runtime: Optional[MyJarvisRuntime] = None,
     *,
     cors_origins: Optional[List[str]] = None,
+    access_token: Optional[str] = None,
+    cloud_mode: Optional[bool] = None,
 ) -> FastAPI:
     """Create the combined OpenJarvis + My-JARVIS FastAPI application."""
     rt = runtime or MyJarvisRuntime()
     active = rt.router.active_brain
     initial_engine = rt.router.get_engine_for(active)
 
-    origins = cors_origins or [
-        "http://localhost:8765",
-        "http://127.0.0.1:8765",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
+    resolved_token = (
+        access_token
+        if access_token is not None
+        else os.environ.get("MY_JARVIS_ACCESS_TOKEN", "")
+    ).strip()
+    resolved_cloud_mode = (
+        cloud_mode
+        if cloud_mode is not None
+        else _is_truthy(os.environ.get("MY_JARVIS_CLOUD_MODE"))
+    )
+    allow_stdio_mcp = not resolved_cloud_mode or _is_truthy(
+        os.environ.get("MY_JARVIS_ALLOW_STDIO_MCP")
+    )
+    allow_local_scan = not resolved_cloud_mode or _is_truthy(
+        os.environ.get("MY_JARVIS_ALLOW_LOCAL_SCAN")
+    )
+
+    env_origins = [
+        o.strip()
+        for o in os.environ.get("MY_JARVIS_CORS_ORIGINS", "").split(",")
+        if o.strip()
     ]
+    origins = (
+        cors_origins
+        or env_origins
+        or [
+            "http://localhost:8765",
+            "http://127.0.0.1:8765",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ]
+    )
 
     app = create_app(
         engine=initial_engine,
@@ -167,12 +326,80 @@ def create_my_jarvis_app(
     )
     app.title = "My-JARVIS (Built on Stanford OpenJarvis)"
     app.state.my_jarvis = rt
+    app.state.my_jarvis_access_token = resolved_token
+    app.state.my_jarvis_cloud_mode = resolved_cloud_mode
+
+    # Apply A+ HTTP security headers and optional cloud access gate
+    app.add_middleware(_JarvisSecurityHeadersMiddleware)
+    if resolved_token:
+        app.add_middleware(_JarvisAccessGateMiddleware, access_token=resolved_token)
 
     @app.on_event("shutdown")
     async def _shutdown_my_jarvis() -> None:
         rt.shutdown()
 
+    # Cloud Run / Cloudflare edge health probe (always fast & unauthenticated)
+    @app.get("/healthz", tags=["health"])
+    async def healthz() -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "my-jarvis",
+            "cloud_mode": resolved_cloud_mode,
+            "auth_enabled": bool(resolved_token),
+        }
+
     api = APIRouter(prefix="/api/jarvis", tags=["my-jarvis"])
+
+    @api.get("/health")
+    async def api_health() -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "my-jarvis",
+            "cloud_mode": resolved_cloud_mode,
+            "auth_enabled": bool(resolved_token),
+        }
+
+    # -- Authentication (Cloud Lock Screen & Session Cookie) ----------------
+
+    @api.get("/auth/status")
+    async def auth_status(request: Request) -> Dict[str, Any]:
+        return {
+            "auth_required": bool(resolved_token),
+            "authenticated": _request_is_authenticated(request, resolved_token),
+            "cloud_mode": resolved_cloud_mode,
+        }
+
+    @api.post("/auth/login")
+    async def auth_login(
+        req: AuthLoginRequest,
+        request: Request,
+        response: Response,
+    ) -> Dict[str, Any]:
+        if not resolved_token:
+            return {"ok": True, "auth_required": False}
+        if not hmac.compare_digest(req.token.strip(), resolved_token):
+            raise HTTPException(
+                status_code=401, detail="Invalid J.A.R.V.I.S. access token."
+            )
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        response.set_cookie(
+            key=_SESSION_COOKIE_NAME,
+            value=_session_signature(resolved_token),
+            httponly=True,
+            secure=is_https,
+            samesite="strict",
+            max_age=60 * 60 * 24 * 14,
+            path="/",
+        )
+        return {"ok": True, "authenticated": True}
+
+    @api.post("/auth/logout")
+    async def auth_logout(response: Response) -> Dict[str, Any]:
+        response.delete_cookie(key=_SESSION_COOKIE_NAME, path="/")
+        return {"ok": True, "authenticated": False}
 
     # -- Core Status, Persona & Chat ----------------------------------------
 
@@ -185,6 +412,8 @@ def create_my_jarvis_app(
         return {
             "ok": True,
             "openjarvis_version": openjarvis.__version__,
+            "cloud_mode": resolved_cloud_mode,
+            "auth_required": bool(resolved_token),
             "active_brain": rt.router.active_brain.to_dict(),
             "active_brain_ready": rt.router.is_brain_configured(rt.router.active_brain),
             "memory_count": len(rt.list_memories()),
@@ -362,7 +591,20 @@ def create_my_jarvis_app(
         return rt.channel_manager.disconnect(channel_id)
 
     @api.post("/channels/webhook/inbound")
-    async def webhook_inbound(req: WebhookInboundRequest) -> Dict[str, Any]:
+    async def webhook_inbound(
+        req: WebhookInboundRequest,
+        request: Request,
+    ) -> Dict[str, Any]:
+        # In cloud mode with access token enabled, require either JARVIS_WEBHOOK_SECRET or authenticated session
+        if resolved_token and not _request_is_authenticated(request, resolved_token):
+            from openjarvis.my_jarvis.brains import load_saved_keys
+
+            expected_wh = load_saved_keys().get("JARVIS_WEBHOOK_SECRET", "").strip()
+            if not expected_wh or not hmac.compare_digest(req.secret, expected_wh):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Webhook secret or Bearer token required in cloud mode.",
+                )
         res = rt.channel_manager.handle_webhook_inbound(
             sender=req.sender,
             content=req.content,
@@ -431,10 +673,20 @@ def create_my_jarvis_app(
 
     @api.get("/mcp")
     async def get_mcp_servers() -> Dict[str, Any]:
-        return rt.mcp_hub.list_servers()
+        data = rt.mcp_hub.list_servers()
+        data["stdio_allowed"] = allow_stdio_mcp
+        return data
 
     @api.post("/mcp/servers")
     async def add_mcp_server(req: MCPServerAddRequest) -> Dict[str, Any]:
+        if req.transport.strip().lower() == "stdio" and not allow_stdio_mcp:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Stdio subprocess MCP servers are disabled in MY_JARVIS_CLOUD_MODE. "
+                    "Use Streamable HTTP MCP servers or set MY_JARVIS_ALLOW_STDIO_MCP=true."
+                ),
+            )
         try:
             spec = rt.mcp_hub.add_server(
                 server_id=req.server_id,
@@ -485,11 +737,22 @@ def create_my_jarvis_app(
 
     @api.post("/audit/site")
     async def run_site_audit(req: SiteAuditRequest) -> Dict[str, Any]:
-        report = audit_website_posture(req.url)
+        report = audit_website_posture(
+            req.url,
+            allow_loopback=not resolved_cloud_mode,
+        )
         return report.to_dict()
 
     @api.post("/audit/repo")
     async def run_repo_audit(req: RepoAuditRequest) -> Dict[str, Any]:
+        if not allow_local_scan:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Local filesystem repo scanning is disabled in MY_JARVIS_CLOUD_MODE. "
+                    "Run `my-jarvis` locally or set MY_JARVIS_ALLOW_LOCAL_SCAN=true."
+                ),
+            )
         return audit_local_repo(req.path)
 
     @api.get("/doctor")
