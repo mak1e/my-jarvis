@@ -1,0 +1,56 @@
+name = "my-jarvis-edge"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+[vars]
+ORIGIN_URL = ""
+EDGE_ENVIRONMENT = "live"
+
+# Production (live branch -> jarvis.ninearmy.com)
+[env.live]
+name = "my-jarvis-edge"
+workers_dev = true
+routes = [
+  { pattern = "jarvis.ninearmy.com", custom_domain = true }
+]
+
+[env.live.ai]
+binding = "AI"
+
+[env.live.vars]
+ORIGIN_URL = ""
+EDGE_ENVIRONMENT = "live"
+
+# Staging / UAT (uat branch -> jarvis-uat.ninearmy.com)
+[env.uat]
+name = "my-jarvis-edge-uat"
+workers_dev = true
+routes = [
+  { pattern = "jarvis-uat.ninearmy.com", custom_domain = true }
+]
+
+[env.uat.ai]
+binding = "AI"
+
+[env.uat.vars]
+ORIGIN_URL = ""
+EDGE_ENVIRONMENT = "uat"
+
+# Development (dev branch -> jarvis-dev.ninearmy.com)
+[env.dev]
+name = "my-jarvis-edge-dev"
+workers_dev = true
+routes = [
+  { pattern = "jarvis-dev.ninearmy.com", custom_domain = true }
+]
+
+[env.dev.ai]
+binding = "AI"
+
+[env.dev.vars]
+ORIGIN_URL = ""
+EDGE_ENVIRONMENT = "dev"

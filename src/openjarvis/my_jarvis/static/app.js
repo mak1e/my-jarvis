@@ -576,6 +576,7 @@
     if (!list) return;
     list.innerHTML = state.providers.map((p) => {
       const isOllama = p.provider === 'ollama';
+      const isCloudflare = p.provider === 'cloudflare';
       return `
         <div class="provider-row">
           <div class="provider-row-head">
@@ -589,6 +590,7 @@
               value="${isOllama ? escapeHtml(p.host || 'http://localhost:11434') : ''}"
               placeholder="${isOllama ? 'http://localhost:11434' : (p.masked ? `Saved (${p.masked}) — paste new key to update` : `Paste ${p.env_var}`)}"
             />
+            ${isCloudflare ? `<input type="text" name="account_id" value="${escapeHtml(p.host || '')}" placeholder="Cloudflare Account ID" />` : ''}
             <button type="submit" class="btn-secondary">Save</button>
           </form>
         </div>
@@ -600,10 +602,13 @@
         e.preventDefault();
         const provider = form.dataset.provider;
         const val = form.querySelector('input[name="secret"]').value.trim();
+        const accountId = form.querySelector('input[name="account_id"]')?.value.trim() || '';
         try {
           const payload = provider === 'ollama'
             ? { provider, host: val }
-            : { provider, api_key: val };
+            : provider === 'cloudflare'
+              ? { provider, api_key: val, host: accountId }
+              : { provider, api_key: val };
           await api('/api/jarvis/providers', {
             method: 'POST',
             body: JSON.stringify(payload),
@@ -1298,13 +1303,38 @@
 
     // Doctor
     $('btn-refresh-doctor').addEventListener('click', loadDoctor);
+
+    // Cloud Access Lock / Unlock
+    $('auth-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('auth-error');
+      if (errEl) errEl.textContent = '';
+      const token = $('auth-token-input').value.trim();
+      if (!token) return;
+      try {
+        await api('/api/jarvis/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({ token }),
+        });
+        $('auth-token-input').value = '';
+        $('auth-overlay').classList.add('hidden');
+        $('btn-lock-jarvis')?.classList.remove('hidden');
+        await hydrateWorkspace();
+        toast('J.A.R.V.I.S. unlocked');
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || 'Invalid access token';
+      }
+    });
+
+    $('btn-lock-jarvis')?.addEventListener('click', async () => {
+      await api('/api/jarvis/auth/logout', { method: 'POST' });
+      $('auth-overlay')?.classList.remove('hidden');
+      $('btn-lock-jarvis')?.classList.add('hidden');
+      toast('Session locked');
+    });
   }
 
-  async function boot() {
-    bindEvents();
-    initTTSVoices();
-    requestAnimationFrame(drawArcCore);
-
+  async function hydrateWorkspace() {
     await Promise.all([loadStatusQuiet(), loadBrains()]);
     try {
       const hist = await api('/api/jarvis/history');
@@ -1312,6 +1342,25 @@
         hist.messages.forEach(renderMessage);
       }
     } catch (_) {}
+  }
+
+  async function boot() {
+    bindEvents();
+    initTTSVoices();
+    requestAnimationFrame(drawArcCore);
+
+    try {
+      const auth = await api('/api/jarvis/auth/status');
+      if (auth.auth_required && !auth.authenticated) {
+        $('auth-overlay')?.classList.remove('hidden');
+        return;
+      }
+      if (auth.auth_required && auth.authenticated) {
+        $('btn-lock-jarvis')?.classList.remove('hidden');
+      }
+    } catch (_) {}
+
+    await hydrateWorkspace();
   }
 
   document.addEventListener('DOMContentLoaded', boot);

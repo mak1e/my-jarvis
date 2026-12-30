@@ -11,6 +11,7 @@ from openjarvis.my_jarvis.brains import (
 )
 from openjarvis.my_jarvis.briefing import MorningBriefingService
 from openjarvis.my_jarvis.channels_bridge import JarvisChannelManager
+from openjarvis.my_jarvis.cloudflare_engine import CloudflareWorkersAIEngine
 from openjarvis.my_jarvis.mcp_hub import JarvisMCPHub
 from openjarvis.my_jarvis.runtime import MyJarvisRuntime
 from openjarvis.my_jarvis.speech_hub import JarvisSpeechHub
@@ -31,6 +32,8 @@ def register_my_jarvis_primitives() -> None:
     """Idempotently register My-JARVIS engines and tools into OpenJarvis."""
     if not EngineRegistry.contains("venice"):
         EngineRegistry.register("venice")(VeniceEngine)
+    if not EngineRegistry.contains("cloudflare_ai"):
+        EngineRegistry.register("cloudflare_ai")(CloudflareWorkersAIEngine)
     if not EngineRegistry.contains("jarvis_offline"):
         EngineRegistry.register("jarvis_offline")(BuiltinOfflineEngine)
     for key, cls in (
@@ -53,6 +56,7 @@ __all__ = [
     "BrainProfile",
     "BrainRouter",
     "BuiltinOfflineEngine",
+    "CloudflareWorkersAIEngine",
     "JarvisChannelManager",
     "JarvisMCPHub",
     "JarvisSpeechHub",
