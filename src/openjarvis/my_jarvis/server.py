@@ -438,7 +438,7 @@ def create_my_jarvis_app(
         return {"ok": True, "cleared": cleared}
 
     @api.post("/chat")
-    async def post_chat(req: ChatRequest) -> Dict[str, Any]:
+    def post_chat(req: ChatRequest) -> Dict[str, Any]:
         try:
             result = rt.chat(
                 req.message,
@@ -470,7 +470,7 @@ def create_my_jarvis_app(
     # -- Brains & Providers -------------------------------------------------
 
     @api.get("/brains")
-    async def list_brains() -> Dict[str, Any]:
+    def list_brains() -> Dict[str, Any]:
         return {
             "active_brain_id": rt.router.active_brain.id,
             "brains": rt.router.list_brains(probe_live=True),
@@ -544,7 +544,7 @@ def create_my_jarvis_app(
     # -- Morning Briefing ---------------------------------------------------
 
     @api.get("/briefing")
-    async def get_briefing(
+    def get_briefing(
         city: Optional[str] = Query(default=None),
         network: bool = Query(default=True),
     ) -> Dict[str, Any]:
@@ -720,7 +720,7 @@ def create_my_jarvis_app(
     # -- Hardware, Hugging Face, Defensive Audits & Doctor ------------------
 
     @api.get("/hardware")
-    async def get_hardware() -> Dict[str, Any]:
+    def get_hardware() -> Dict[str, Any]:
         profile = inspect_hardware(rt.router.ollama_host)
         recs = recommend_models_for_hardware(profile)
         return {
@@ -729,14 +729,14 @@ def create_my_jarvis_app(
         }
 
     @api.get("/hf-models")
-    async def get_hf_models(
+    def get_hf_models(
         q: str = Query(default="abliterated", min_length=1, max_length=100),
         limit: int = Query(default=8, ge=1, le=20),
     ) -> Dict[str, Any]:
         return search_huggingface_gguf(q, limit=limit)
 
     @api.post("/audit/site")
-    async def run_site_audit(req: SiteAuditRequest) -> Dict[str, Any]:
+    def run_site_audit(req: SiteAuditRequest) -> Dict[str, Any]:
         report = audit_website_posture(
             req.url,
             allow_loopback=not resolved_cloud_mode,
@@ -744,7 +744,7 @@ def create_my_jarvis_app(
         return report.to_dict()
 
     @api.post("/audit/repo")
-    async def run_repo_audit(req: RepoAuditRequest) -> Dict[str, Any]:
+    def run_repo_audit(req: RepoAuditRequest) -> Dict[str, Any]:
         if not allow_local_scan:
             raise HTTPException(
                 status_code=403,
@@ -756,7 +756,7 @@ def create_my_jarvis_app(
         return audit_local_repo(req.path)
 
     @api.get("/doctor")
-    async def run_doctor() -> Dict[str, Any]:
+    def run_doctor() -> Dict[str, Any]:
         return rt.run_doctor()
 
     app.include_router(api)

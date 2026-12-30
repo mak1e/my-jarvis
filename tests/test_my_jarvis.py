@@ -554,3 +554,60 @@ def test_cloud_access_gate_security_headers_and_cloud_mode(tmp_path: Path) -> No
     # Logout re-locks the session
     assert client.post("/api/jarvis/auth/logout").status_code == 200
     assert client.get("/api/jarvis/status").status_code == 401
+
+
+def test_cloudflare_edge_ai_bridge_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from openjarvis.my_jarvis.cloudflare_engine import CloudflareWorkersAIEngine
+
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.setenv("MY_JARVIS_EDGE_AI_URL", "https://jarvis.ninearmy.com/edge/ai")
+    monkeypatch.setenv("MY_JARVIS_ACCESS_TOKEN", "edge-bridge-secret")
+
+    router = BrainRouter(state_path=tmp_path / "brains.json")
+    cf_brain = router.resolve_brain("cf-llama-70b")
+    assert cf_brain is not None
+    assert router.is_brain_configured(cf_brain) is True
+    assert router.active_brain.id == "cf-llama-70b"
+
+    captured: Dict[str, Any] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("Authorization")
+        return httpx.Response(
+            200,
+            json={
+                "model": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Edge bridge online.",
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 4},
+            },
+        )
+
+    eng = CloudflareWorkersAIEngine()
+    assert eng._via_edge_bridge is True
+    assert eng.can_serve("@cf/meta/llama-3.3-70b-instruct-fp8-fast") is True
+    eng._client = httpx.Client(
+        base_url=eng._host,
+        headers=eng._headers,
+        transport=httpx.MockTransport(_handler),
+    )
+    res = eng.generate(
+        [Message(role=Role.USER, content="Hello")],
+        model="@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    )
+    assert res["content"] == "Edge bridge online."
+    assert (
+        captured["url"]
+        == "https://jarvis.ninearmy.com/edge/ai/v1/chat/completions"
+    )
+    assert captured["auth"] == "Bearer edge-bridge-secret"

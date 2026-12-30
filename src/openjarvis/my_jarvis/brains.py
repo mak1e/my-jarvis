@@ -578,6 +578,13 @@ class BrainRouter:
             pass
         return False, []
 
+    @staticmethod
+    def _has_cloudflare_edge_bridge() -> bool:
+        return bool(
+            os.environ.get("MY_JARVIS_EDGE_AI_URL", "").strip()
+            and os.environ.get("MY_JARVIS_ACCESS_TOKEN", "").strip()
+        )
+
     def is_brain_configured(self, brain: BrainProfile) -> bool:
         if brain.provider == "jarvis_offline":
             return True
@@ -586,9 +593,9 @@ class BrainRouter:
             return live
         if brain.provider == "cloudflare_ai":
             keys = load_saved_keys()
-            return bool(
-                keys.get("CLOUDFLARE_API_TOKEN") and keys.get("CLOUDFLARE_ACCOUNT_ID")
-            )
+            if keys.get("CLOUDFLARE_API_TOKEN") and keys.get("CLOUDFLARE_ACCOUNT_ID"):
+                return True
+            return self._has_cloudflare_edge_bridge()
         if brain.env_var:
             keys = load_saved_keys()
             if brain.env_var == "GEMINI_API_KEY" and keys.get("GOOGLE_API_KEY"):
@@ -627,9 +634,12 @@ class BrainRouter:
             elif brain.provider == "cloudflare_ai":
                 has_tok = bool(keys.get("CLOUDFLARE_API_TOKEN"))
                 has_acc = bool(keys.get("CLOUDFLARE_ACCOUNT_ID"))
-                ready = has_tok and has_acc
-                if ready:
+                has_bridge = self._has_cloudflare_edge_bridge()
+                ready = (has_tok and has_acc) or has_bridge
+                if has_tok and has_acc:
                     status_note = f"Cloudflare AI ready ({mask_secret(keys['CLOUDFLARE_API_TOKEN'])})"
+                elif has_bridge:
+                    status_note = "Cloudflare Workers AI live via Edge Gateway"
                 else:
                     status_note = "Set CLOUDFLARE_API_TOKEN + Account ID in Brains tab"
             else:
@@ -855,11 +865,16 @@ class BrainRouter:
             label, kind = meta[prov]
             if prov == "cloudflare":
                 acc = keys.get("CLOUDFLARE_ACCOUNT_ID", "")
-                configured = bool(val and acc)
+                has_bridge = self._has_cloudflare_edge_bridge()
+                configured = bool(val and acc) or has_bridge
                 status = (
                     "Workers AI Ready"
-                    if configured
-                    else ("Set Account ID" if val else "Not Set")
+                    if (val and acc)
+                    else (
+                        "Edge Gateway AI Ready"
+                        if has_bridge
+                        else ("Set Account ID" if val else "Not Set")
+                    )
                 )
             else:
                 acc = ""

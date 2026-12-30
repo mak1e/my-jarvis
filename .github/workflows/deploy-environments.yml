@@ -1,0 +1,187 @@
+name: Deploy My-JARVIS (dev / uat / live)
+
+on:
+  push:
+    branches:
+      - dev
+      - uat
+      - live
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment to deploy"
+        required: true
+        type: choice
+        default: dev
+        options:
+          - dev
+          - uat
+          - live
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-my-jarvis-${{ inputs.environment || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve Environment
+    runs-on: ubuntu-latest
+    outputs:
+      env_name: ${{ steps.meta.outputs.env_name }}
+      service_name: ${{ steps.meta.outputs.service_name }}
+      bucket_name: ${{ steps.meta.outputs.bucket_name }}
+      secret_name: ${{ steps.meta.outputs.secret_name }}
+      domain: ${{ steps.meta.outputs.domain }}
+      workers_dev_host: ${{ steps.meta.outputs.workers_dev_host }}
+    steps:
+      - id: meta
+        run: |
+          ENV_NAME="${{ inputs.environment || github.ref_name }}"
+          PROJECT_ID="${{ vars.GCP_PROJECT_ID || 'gen-lang-client-0992160237' }}"
+          case "$ENV_NAME" in
+            live)
+              echo "env_name=live" >> "$GITHUB_OUTPUT"
+              echo "service_name=my-jarvis" >> "$GITHUB_OUTPUT"
+              echo "bucket_name=${PROJECT_ID}-my-jarvis-data" >> "$GITHUB_OUTPUT"
+              echo "secret_name=my-jarvis-access-token" >> "$GITHUB_OUTPUT"
+              echo "domain=jarvis.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "workers_dev_host=my-jarvis-edge.mark-guadalupe-081.workers.dev" >> "$GITHUB_OUTPUT"
+              ;;
+            uat)
+              echo "env_name=uat" >> "$GITHUB_OUTPUT"
+              echo "service_name=my-jarvis-uat" >> "$GITHUB_OUTPUT"
+              echo "bucket_name=${PROJECT_ID}-my-jarvis-uat-data" >> "$GITHUB_OUTPUT"
+              echo "secret_name=my-jarvis-uat-access-token" >> "$GITHUB_OUTPUT"
+              echo "domain=jarvis-uat.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "workers_dev_host=my-jarvis-edge-uat.mark-guadalupe-081.workers.dev" >> "$GITHUB_OUTPUT"
+              ;;
+            dev)
+              echo "env_name=dev" >> "$GITHUB_OUTPUT"
+              echo "service_name=my-jarvis-dev" >> "$GITHUB_OUTPUT"
+              echo "bucket_name=${PROJECT_ID}-my-jarvis-dev-data" >> "$GITHUB_OUTPUT"
+              echo "secret_name=my-jarvis-dev-access-token" >> "$GITHUB_OUTPUT"
+              echo "domain=jarvis-dev.ninearmy.com" >> "$GITHUB_OUTPUT"
+              echo "workers_dev_host=my-jarvis-edge-dev.mark-guadalupe-081.workers.dev" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported environment: $ENV_NAME" >&2
+              exit 1
+              ;;
+          esac
+
+  validate:
+    name: CI Quality Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra server --extra dev
+
+      - name: Run My-JARVIS test suite & linters
+        run: |
+          uv run pytest tests/test_my_jarvis.py -v
+          uv run ruff check --ignore E501 src/openjarvis/my_jarvis/ tests/test_my_jarvis.py
+          node --check deploy/cloudflare/src/worker.js
+          bash -n deploy/gcp/deploy_cloud_run.sh
+          bash -n deploy/cloudflare/deploy_cloudflare.sh
+
+  deploy:
+    name: Deploy to ${{ needs.resolve.outputs.env_name }} (${{ needs.resolve.outputs.domain }})
+    needs: [resolve, validate]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ needs.resolve.outputs.env_name }}
+      url: https://${{ needs.resolve.outputs.domain }}
+    env:
+      ENV_NAME: ${{ needs.resolve.outputs.env_name }}
+      SERVICE_NAME: ${{ needs.resolve.outputs.service_name }}
+      BUCKET_NAME: ${{ needs.resolve.outputs.bucket_name }}
+      SECRET_NAME: ${{ needs.resolve.outputs.secret_name }}
+      DOMAIN: ${{ needs.resolve.outputs.domain }}
+      WORKERS_DEV_HOST: ${{ needs.resolve.outputs.workers_dev_host }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'gen-lang-client-0992160237' }}
+      GCP_REGION: ${{ vars.GCP_REGION || 'australia-southeast1' }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || '0812e2747b45ce6cd834d09243af59b2' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity OIDC)
+        if: ${{ vars.GCP_WIF_PROVIDER != '' && vars.GCP_DEPLOY_SA != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Authenticate to Google Cloud (SA Key Fallback)
+        if: ${{ vars.GCP_WIF_PROVIDER == '' && secrets.GCP_SA_KEY != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+
+      - name: Build and push container image
+        run: |
+          IMAGE_SHA="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/my-jarvis/my-jarvis:${ENV_NAME}-${GITHUB_SHA::12}"
+          IMAGE_ENV="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/my-jarvis/my-jarvis:${ENV_NAME}"
+          docker build -f deploy/my_jarvis/Dockerfile -t "$IMAGE_SHA" -t "$IMAGE_ENV" .
+          docker push "$IMAGE_SHA"
+          docker push "$IMAGE_ENV"
+          echo "IMAGE_URI=${IMAGE_SHA}" >> "$GITHUB_ENV"
+
+      - name: Deploy backend to Google Cloud Run
+        run: |
+          gcloud run deploy "$SERVICE_NAME" \
+            --image "$IMAGE_URI" \
+            --region "$GCP_REGION" \
+            --project "$GCP_PROJECT_ID" \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 8080 \
+            --cpu 1 \
+            --memory 1Gi \
+            --min-instances 0 \
+            --max-instances 3 \
+            --timeout 120 \
+            --execution-environment gen2 \
+            --add-volume "name=jarvis-data,type=cloud-storage,bucket=${BUCKET_NAME}" \
+            --add-volume-mount "volume=jarvis-data,mount-path=/data" \
+            --set-env-vars "^@^MY_JARVIS_CLOUD_MODE=true@OPENJARVIS_HOME=/data@MY_JARVIS_ENV=${ENV_NAME}@CLOUDFLARE_ACCOUNT_ID=${CLOUDFLARE_ACCOUNT_ID}@MY_JARVIS_EDGE_AI_URL=https://${DOMAIN}/edge/ai@MY_JARVIS_CORS_ORIGINS=https://${DOMAIN},https://${WORKERS_DEV_HOST}" \
+            --set-secrets "MY_JARVIS_ACCESS_TOKEN=${SECRET_NAME}:latest"
+
+          CLOUD_RUN_URL="$(gcloud run services describe "$SERVICE_NAME" --region "$GCP_REGION" --project "$GCP_PROJECT_ID" --format='value(status.url)')"
+          echo "CLOUD_RUN_URL=${CLOUD_RUN_URL}" >> "$GITHUB_ENV"
+          echo "Deployed Cloud Run (${ENV_NAME}): ${CLOUD_RUN_URL}"
+
+      - name: Deploy Cloudflare Edge Worker (when CLOUDFLARE_API_TOKEN secret is configured)
+        if: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ env.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: deploy/cloudflare
+          command: deploy --env ${{ env.ENV_NAME }} --var ORIGIN_URL:${{ env.CLOUD_RUN_URL }}
+
+      - name: Post-deploy live health verification
+        run: |
+          echo "==> Checking Cloudflare Edge: https://${DOMAIN}/edge/health"
+          curl -fsS "https://${DOMAIN}/edge/health"
+          echo ""
+          echo "==> Checking Backend via Edge: https://${DOMAIN}/api/jarvis/health"
+          curl -fsS "https://${DOMAIN}/api/jarvis/health"
+          echo ""

@@ -19,11 +19,12 @@ const EDGE_SECURITY_HEADERS = {
   "X-Jarvis-Edge": "cloudflare-worker",
 };
 
-function withEdgeHeaders(resp) {
+function withEdgeHeaders(resp, envName = "live") {
   const headers = new Headers(resp.headers);
   for (const [k, v] of Object.entries(EDGE_SECURITY_HEADERS)) {
     if (!headers.has(k)) headers.set(k, v);
   }
+  headers.set("X-Jarvis-Env", envName);
   return new Response(resp.body, {
     status: resp.status,
     statusText: resp.statusText,
@@ -31,13 +32,36 @@ function withEdgeHeaders(resp) {
   });
 }
 
-function renderSetupLanding(url) {
+function timingSafeBearerMatch(authHeader, expectedSecret) {
+  if (!expectedSecret) return false;
+  const expected = `Bearer ${expectedSecret}`;
+  const enc = new TextEncoder();
+  const a = enc.encode(authHeader || "");
+  const b = enc.encode(expected);
+  if (a.byteLength !== b.byteLength) return false;
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+function extractWorkersAIText(result) {
+  if (typeof result === "string") return result;
+  if (!result || typeof result !== "object") return "";
+  if (typeof result.response === "string") return result.response;
+  if (Array.isArray(result.choices) && result.choices[0]?.message?.content) {
+    return String(result.choices[0].message.content);
+  }
+  if (result.result && typeof result.result.response === "string") {
+    return result.result.response;
+  }
+  return JSON.stringify(result);
+}
+
+function renderSetupLanding(url, envName) {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>My-JARVIS Edge Gateway — Ready</title>
+  <title>My-JARVIS Edge Gateway (${envName}) — Ready</title>
   <style>
     body{margin:0;min-height:100vh;display:grid;place-items:center;background:#080b10;color:#eef2f7;font-family:system-ui,-apple-system,sans-serif;padding:24px}
     .card{max-width:560px;background:#101620;border:1px solid rgba(148,163,184,.18);border-radius:14px;padding:28px;line-height:1.6}
@@ -49,12 +73,12 @@ function renderSetupLanding(url) {
 </head>
 <body>
   <div class="card">
-    <div class="tag">CLOUDFLARE EDGE ONLINE</div>
+    <div class="tag">CLOUDFLARE EDGE ONLINE · ${envName.toUpperCase()}</div>
     <h1>J.A.R.V.I.S. Edge Gateway Ready</h1>
     <p>Your Cloudflare Worker is live at <code>${url.origin}</code>. Connect your GCP Cloud Run (or Cloudflare Tunnel) backend by setting <code>ORIGIN_URL</code>:</p>
     <pre>cd deploy/cloudflare
 npx wrangler secret put ORIGIN_URL
-# Paste your Cloud Run URL, e.g. https://my-jarvis-xxxx-uc.a.run.app</pre>
+# Paste your Cloud Run URL, e.g. https://my-jarvis-xxxx-ts.a.run.app</pre>
     <p>Health probe: <code>${url.origin}/edge/health</code></p>
   </div>
 </body>
@@ -63,13 +87,125 @@ npx wrangler secret put ORIGIN_URL
     new Response(html, {
       status: 200,
       headers: { "Content-Type": "text/html; charset=utf-8" },
-    })
+    }),
+    envName
   );
+}
+
+async function handleEdgeAI(request, env, envName, isOpenAICompat) {
+  if (!env.AI) {
+    return withEdgeHeaders(
+      Response.json(
+        { ok: false, error: "Enable [ai] binding in wrangler.toml to use edge Workers AI." },
+        { status: 503 }
+      ),
+      envName
+    );
+  }
+  if (!env.MY_JARVIS_ACCESS_TOKEN) {
+    return withEdgeHeaders(
+      Response.json(
+        { ok: false, error: "Set MY_JARVIS_ACCESS_TOKEN Worker secret to enable /edge/ai." },
+        { status: 503 }
+      ),
+      envName
+    );
+  }
+  const auth = request.headers.get("authorization") || "";
+  if (!timingSafeBearerMatch(auth, env.MY_JARVIS_ACCESS_TOKEN)) {
+    return withEdgeHeaders(
+      Response.json({ ok: false, error: "Unauthorized" }, { status: 401 }),
+      envName
+    );
+  }
+
+  const body = await request.json().catch(() => ({}));
+  const model = body.model || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+  const messages = Array.isArray(body.messages) && body.messages.length
+    ? body.messages.map((m) => ({
+        role: String(m.role || "user"),
+        content: typeof m.content === "string" ? m.content : JSON.stringify(m.content || ""),
+      }))
+    : [
+        { role: "system", content: "You are J.A.R.V.I.S., a concise personal AI assistant." },
+        { role: "user", content: String(body.prompt || "Status report.") },
+      ];
+  const aiInput = {
+    messages,
+    max_tokens: Number(body.max_tokens) || 1024,
+  };
+  if (typeof body.temperature === "number") {
+    aiInput.temperature = body.temperature;
+  }
+
+  try {
+    const result = await env.AI.run(model, aiInput);
+    if (!isOpenAICompat) {
+      return withEdgeHeaders(Response.json({ ok: true, model, result }), envName);
+    }
+
+    const content = extractWorkersAIText(result);
+    const usage = result?.usage || {
+      prompt_tokens: 0,
+      completion_tokens: Math.max(1, Math.ceil(content.length / 4)),
+      total_tokens: Math.max(1, Math.ceil(content.length / 4)),
+    };
+    const created = Math.floor(Date.now() / 1000);
+    const id = `cfai-${crypto.randomUUID()}`;
+
+    if (body.stream === true) {
+      const chunk = JSON.stringify({
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: "stop" }],
+      });
+      const sse = `data: ${chunk}\n\ndata: [DONE]\n\n`;
+      return withEdgeHeaders(
+        new Response(sse, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+          },
+        }),
+        envName
+      );
+    }
+
+    return withEdgeHeaders(
+      Response.json({
+        id,
+        object: "chat.completion",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content },
+            finish_reason: "stop",
+          },
+        ],
+        usage,
+      }),
+      envName
+    );
+  } catch (err) {
+    return withEdgeHeaders(
+      Response.json(
+        { error: { message: `Cloudflare Workers AI error: ${String(err)}`, type: "edge_ai_error" } },
+        { status: 502 }
+      ),
+      envName
+    );
+  }
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const envName = (env.EDGE_ENVIRONMENT || "live").trim();
 
     // 1. Instant edge liveness probe
     if (url.pathname === "/edge/health") {
@@ -77,45 +213,29 @@ export default {
         Response.json({
           ok: true,
           edge: "cloudflare-workers",
+          environment: envName,
+          hostname: url.hostname,
           origin_configured: Boolean((env.ORIGIN_URL || "").trim()),
           workers_ai_bound: Boolean(env.AI),
+          edge_ai_auth_configured: Boolean(env.MY_JARVIS_ACCESS_TOKEN),
           colo: request.cf?.colo || "unknown",
-        })
+        }),
+        envName
       );
     }
 
-    // 2. Optional direct Cloudflare Workers AI edge inference (requires [ai] binding + MY_JARVIS_ACCESS_TOKEN)
+    // 2. Protected Cloudflare Workers AI edge inference endpoints
     if (url.pathname === "/edge/ai" && request.method === "POST") {
-      if (!env.AI) {
-        return withEdgeHeaders(
-          Response.json(
-            { ok: false, error: "Enable [ai] binding in wrangler.toml to use edge Workers AI." },
-            { status: 503 }
-          )
-        );
-      }
-      if (env.MY_JARVIS_ACCESS_TOKEN) {
-        const auth = request.headers.get("authorization") || "";
-        if (auth !== `Bearer ${env.MY_JARVIS_ACCESS_TOKEN}`) {
-          return withEdgeHeaders(
-            Response.json({ ok: false, error: "Unauthorized" }, { status: 401 })
-          );
-        }
-      }
-      const body = await request.json().catch(() => ({}));
-      const model = body.model || "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
-      const messages = body.messages || [
-        { role: "system", content: "You are J.A.R.V.I.S., a concise personal AI assistant." },
-        { role: "user", content: body.prompt || "Status report." },
-      ];
-      const result = await env.AI.run(model, { messages });
-      return withEdgeHeaders(Response.json({ ok: true, model, result }));
+      return handleEdgeAI(request, env, envName, false);
+    }
+    if (url.pathname === "/edge/ai/v1/chat/completions" && request.method === "POST") {
+      return handleEdgeAI(request, env, envName, true);
     }
 
     // 3. Proxy to GCP Cloud Run / Tunnel origin
     const originBase = (env.ORIGIN_URL || "").trim().replace(/\/+$/, "");
     if (!originBase) {
-      return renderSetupLanding(url);
+      return renderSetupLanding(url, envName);
     }
 
     const upstreamUrl = new URL(url.pathname + url.search, originBase);
@@ -135,7 +255,7 @@ export default {
 
     try {
       const upstreamResp = await fetch(upstreamUrl.toString(), init);
-      return withEdgeHeaders(upstreamResp);
+      return withEdgeHeaders(upstreamResp, envName);
     } catch (err) {
       return withEdgeHeaders(
         Response.json(
@@ -145,7 +265,8 @@ export default {
             detail: String(err),
           },
           { status: 502 }
-        )
+        ),
+        envName
       );
     }
   },

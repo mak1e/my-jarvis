@@ -40,20 +40,27 @@ A custom, voice-enabled, multi-brain personal AI built directly on top of Stanfo
   --gpu
 ```
 
-### Option C: Automated GitHub Actions Deploy
-Add `GCP_PROJECT_ID`, `GCP_SA_KEY`, and `MY_JARVIS_ACCESS_TOKEN` to your GitHub repo secrets and run **Actions → Deploy My-JARVIS to Google Cloud Run**.
+### Option C: Automated Multi-Environment DevOps (`dev`, `uat`, `live`)
+Pushing to the DevOps branches triggers [`.github/workflows/deploy-environments.yml`](.github/workflows/deploy-environments.yml) using keyless GCP Workload Identity Federation (OIDC):
+
+| Git Branch | Environment | Public Domain | Cloud Run Service (`australia-southeast1`) | GCS Bucket |
+|---|---|---|---|---|
+| `dev` | Development | `https://jarvis-dev.ninearmy.com` | `my-jarvis-dev` | `gen-lang-client-0992160237-my-jarvis-dev-data` |
+| `uat` | Staging / UAT | `https://jarvis-uat.ninearmy.com` | `my-jarvis-uat` | `gen-lang-client-0992160237-my-jarvis-uat-data` |
+| `live` | Production | `https://jarvis.ninearmy.com` | `my-jarvis` | `gen-lang-client-0992160237-my-jarvis-data` |
 
 ---
 
 ## Deploy to Cloudflare (Global Edge Gateway + Workers AI)
 
-Deploy the Cloudflare Worker edge gateway in front of your GCP Cloud Run service (or home machine via Cloudflare Tunnel):
+Deploy any environment's Cloudflare Worker edge gateway with automatic custom domain routing and protected `/edge/ai/v1/chat/completions` Workers AI bridge:
 ```bash
-export CLOUDFLARE_API_TOKEN="your-cloudflare-token"
-./deploy/cloudflare/deploy_cloudflare.sh --origin https://my-jarvis-xxxx-uc.a.run.app
+./deploy/cloudflare/deploy_cloudflare.sh --env live --origin https://my-jarvis-xxxx-ts.a.run.app
+./deploy/cloudflare/deploy_cloudflare.sh --env uat  --origin https://my-jarvis-uat-xxxx-ts.a.run.app
+./deploy/cloudflare/deploy_cloudflare.sh --env dev  --origin https://my-jarvis-dev-xxxx-ts.a.run.app
 ```
-- Global edge routing, A+ edge security headers, `/edge/health` probe, and optional direct `[ai]` Workers AI binding.
-- Or run **Actions → Deploy My-JARVIS Edge Gateway to Cloudflare Workers** with `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `MY_JARVIS_ORIGIN_URL`.
+- Global edge routing, A+ edge security headers, `/edge/health` probe, and protected `[ai]` Workers AI bridge (zero-config Llama 3.3 70B / DeepSeek-R1 32B / Qwen 2.5 Coder 32B via `MY_JARVIS_EDGE_AI_URL`).
+- Add `CLOUDFLARE_API_TOKEN` to GitHub repo secrets if you also want GitHub Actions to redeploy `worker.js` changes automatically on branch push.
 
 ---
 

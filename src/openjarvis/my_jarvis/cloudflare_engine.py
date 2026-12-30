@@ -70,8 +70,23 @@ class CloudflareWorkersAIEngine(_OpenAICompatibleEngine):
             account_id or _read_env_or_file("CLOUDFLARE_ACCOUNT_ID") or ""
         ).strip()
         resolved_key = api_key or _read_env_or_file("CLOUDFLARE_API_TOKEN")
+        self._edge_bridge_url = (
+            _read_env_or_file("MY_JARVIS_EDGE_AI_URL") or ""
+        ).strip().rstrip("/")
+        self._via_edge_bridge = False
+
         if host:
             resolved_host = host.rstrip("/")
+        elif resolved_key and self._account_id:
+            resolved_host = (
+                f"https://api.cloudflare.com/client/v4/accounts/{self._account_id}/ai"
+            )
+        elif self._edge_bridge_url and os.environ.get("MY_JARVIS_ACCESS_TOKEN", "").strip():
+            # Zero-config fallback: route through the deployed Cloudflare Worker's
+            # protected /edge/ai/v1/chat/completions Workers AI binding.
+            resolved_host = self._edge_bridge_url
+            resolved_key = os.environ.get("MY_JARVIS_ACCESS_TOKEN", "").strip()
+            self._via_edge_bridge = True
         elif self._account_id:
             resolved_host = (
                 f"https://api.cloudflare.com/client/v4/accounts/{self._account_id}/ai"
@@ -87,9 +102,22 @@ class CloudflareWorkersAIEngine(_OpenAICompatibleEngine):
         return model
 
     def can_serve(self, model: str) -> bool:
+        if self._via_edge_bridge:
+            return bool(self._api_key and self._edge_bridge_url)
         return bool(self._api_key and self._account_id)
 
     def health(self) -> bool:
+        if self._via_edge_bridge:
+            if not (self._api_key and self._edge_bridge_url):
+                return False
+            try:
+                base_origin = self._edge_bridge_url.split("/edge/ai", 1)[0]
+                resp = self._client.get(f"{base_origin}/edge/health", timeout=5.0)
+                return resp.status_code == 200 and bool(
+                    resp.json().get("workers_ai_bound")
+                )
+            except Exception:
+                return False
         if not (self._api_key and self._account_id):
             return False
         try:

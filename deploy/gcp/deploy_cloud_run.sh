@@ -10,6 +10,7 @@ REGION="${GCP_REGION:-us-central1}"
 SERVICE_NAME="${CLOUD_RUN_SERVICE:-my-jarvis}"
 REPO_NAME="${ARTIFACT_REPO:-my-jarvis}"
 USE_GPU="false"
+USE_LOCAL_DOCKER="false"
 DATA_BUCKET=""
 ACCESS_TOKEN="${MY_JARVIS_ACCESS_TOKEN:-}"
 
@@ -21,8 +22,9 @@ while [[ $# -gt 0 ]]; do
     --bucket) DATA_BUCKET="$2"; shift 2 ;;
     --token) ACCESS_TOKEN="$2"; shift 2 ;;
     --gpu) USE_GPU="true"; shift ;;
+    --local-docker) USE_LOCAL_DOCKER="true"; shift ;;
     -h|--help)
-      echo "Usage: $0 --project <GCP_PROJECT_ID> [--region us-central1] [--service my-jarvis] [--bucket <GCS_BUCKET>] [--token <ACCESS_TOKEN>] [--gpu]"
+      echo "Usage: $0 --project <GCP_PROJECT_ID> [--region us-central1] [--service my-jarvis] [--bucket <GCS_BUCKET>] [--token <ACCESS_TOKEN>] [--gpu] [--local-docker]"
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
@@ -49,12 +51,14 @@ cd "$REPO_ROOT"
 echo "==> Target GCP Project: $PROJECT_ID | Region: $REGION | Service: $SERVICE_NAME | GPU: $USE_GPU"
 "$GCLOUD_BIN" config set project "$PROJECT_ID" --quiet
 
-echo "==> Enabling required GCP APIs (Cloud Run, Cloud Build, Artifact Registry, Secret Manager)..."
+echo "==> Enabling required GCP APIs (Cloud Run, Cloud Build, Artifact Registry, Secret Manager, Compute, Storage)..."
 "$GCLOUD_BIN" services enable \
   run.googleapis.com \
   cloudbuild.googleapis.com \
   artifactregistry.googleapis.com \
   secretmanager.googleapis.com \
+  compute.googleapis.com \
+  storage.googleapis.com \
   --project "$PROJECT_ID"
 
 echo "==> Ensuring Artifact Registry Docker repository '$REPO_NAME' exists..."
@@ -87,13 +91,22 @@ else
   fi
 fi
 
-# Grant default Compute Engine service account access to the secret
+# Grant default Compute Engine service account access to the secret & Cloud Build permissions
 PROJECT_NUMBER="$("$GCLOUD_BIN" projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 COMPUTE_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
-"$GCLOUD_BIN" secrets add-iam-policy-binding "$SECRET_NAME" \
+for _ in 1 2 3 4 5; do
+  if "$GCLOUD_BIN" secrets add-iam-policy-binding "$SECRET_NAME" \
+    --member="serviceAccount:${COMPUTE_SA}" \
+    --role="roles/secretmanager.secretAccessor" \
+    --project="$PROJECT_ID" --quiet >/dev/null 2>&1; then
+    break
+  fi
+  sleep 3
+done
+"$GCLOUD_BIN" projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${COMPUTE_SA}" \
-  --role="roles/secretmanager.secretAccessor" \
-  --project="$PROJECT_ID" --quiet >/dev/null
+  --role="roles/cloudbuild.builds.builder" \
+  --condition=None --quiet >/dev/null 2>&1 || true
 
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/${SERVICE_NAME}:latest"
 DOCKERFILE="deploy/my_jarvis/Dockerfile"
@@ -101,17 +114,27 @@ if [[ "$USE_GPU" == "true" ]]; then
   DOCKERFILE="deploy/my_jarvis/Dockerfile.gpu"
 fi
 
-echo "==> Building image $IMAGE_URI via Cloud Build ($DOCKERFILE)..."
-CLOUDBUILD_TMP="$(mktemp /tmp/cloudbuild-myjarvis.XXXXXX.yaml)"
-trap 'rm -f "$CLOUDBUILD_TMP"' EXIT
-cat > "$CLOUDBUILD_TMP" <<EOF
+if [[ "$USE_LOCAL_DOCKER" == "true" ]]; then
+  echo "==> Building & pushing image $IMAGE_URI via local Docker ($DOCKERFILE)..."
+  docker build -f "$DOCKERFILE" -t "$IMAGE_URI" .
+  DOCKER_AR_CFG="$(mktemp -d /tmp/docker-ar.XXXXXX)"
+  trap 'rm -rf "$DOCKER_AR_CFG"' EXIT
+  "$GCLOUD_BIN" auth print-access-token 2>/dev/null | tr -d '\r\n' | \
+    docker --config "$DOCKER_AR_CFG" login -u oauth2accesstoken --password-stdin "https://${REGION}-docker.pkg.dev"
+  docker --config "$DOCKER_AR_CFG" push "$IMAGE_URI"
+else
+  echo "==> Building image $IMAGE_URI via Cloud Build ($DOCKERFILE)..."
+  CLOUDBUILD_TMP="$(mktemp /tmp/cloudbuild-myjarvis.XXXXXX.yaml)"
+  trap 'rm -f "$CLOUDBUILD_TMP"' EXIT
+  cat > "$CLOUDBUILD_TMP" <<EOF
 steps:
   - name: 'gcr.io/cloud-builders/docker'
     args: ['build', '-f', '${DOCKERFILE}', '-t', '${IMAGE_URI}', '.']
 images:
   - '${IMAGE_URI}'
 EOF
-"$GCLOUD_BIN" builds submit --config "$CLOUDBUILD_TMP" --project "$PROJECT_ID" .
+  "$GCLOUD_BIN" builds submit --config "$CLOUDBUILD_TMP" --project "$PROJECT_ID" .
+fi
 
 # Assemble Cloud Run deploy flags
 DEPLOY_ARGS=(
@@ -130,7 +153,7 @@ DEPLOY_ARGS=(
 
 # Optional cloud provider keys forwarded if present in local environment
 EXTRA_ENVS=()
-for var in VENICE_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY DEEPSEEK_API_KEY OPENROUTER_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+for var in VENICE_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY DEEPSEEK_API_KEY OPENROUTER_API_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID MY_JARVIS_CORS_ORIGINS MY_JARVIS_EDGE_AI_URL; do
   if [[ -n "${!var:-}" ]]; then
     EXTRA_ENVS+=("${var}=${!var}")
   fi
@@ -162,6 +185,10 @@ if [[ -n "$DATA_BUCKET" ]]; then
   if ! "$GCLOUD_BIN" storage buckets describe "gs://${DATA_BUCKET}" --project="$PROJECT_ID" >/dev/null 2>&1; then
     "$GCLOUD_BIN" storage buckets create "gs://${DATA_BUCKET}" --location="$REGION" --project="$PROJECT_ID"
   fi
+  "$GCLOUD_BIN" storage buckets add-iam-policy-binding "gs://${DATA_BUCKET}" \
+    --member="serviceAccount:${COMPUTE_SA}" \
+    --role="roles/storage.objectAdmin" \
+    --project="$PROJECT_ID" --quiet >/dev/null 2>&1 || true
   DEPLOY_ARGS+=(
     --execution-environment gen2
     --add-volume "name=jarvis-data,type=cloud-storage,bucket=${DATA_BUCKET}"
@@ -177,7 +204,7 @@ echo ""
 echo "=================================================================="
 echo "J.A.R.V.I.S. deployed to Google Cloud Run!"
 echo "URL:          ${SERVICE_URL}"
-echo "Health check: ${SERVICE_URL}/healthz"
+echo "Health check: ${SERVICE_URL}/api/jarvis/health"
 if [[ -n "$ACCESS_TOKEN" ]]; then
   echo "Access Token: ${ACCESS_TOKEN}"
   echo "(Saved in GCP Secret Manager as '${SECRET_NAME}')"
